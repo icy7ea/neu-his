@@ -1,0 +1,164 @@
+"""Codex 辅助创建，模拟 GitHub API 响应，不需要凭据。"""
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts import review
+
+
+class GateTests(unittest.TestCase):
+    repo = "maintainer/example"
+    owner = "maintainer"
+    sha = "a" * 40
+
+    def setUp(self):
+        self.pr = dict(state="open", draft=False, labels=[], changed_files=1, user={"login": "dev"},
+                       mergeable=True, mergeable_state="clean", requested_reviewers=[], requested_teams=[],
+                       head={"sha": self.sha, "repo": {"full_name": self.repo}},
+                       base={"sha": "b" * 40, "ref": "main"})
+        self.files = [dict(filename="frontend/src/App.vue", status="modified", changes=2,
+                           additions=1, deletions=1, patch="@@ -1 +1 @@\n-a\n+b")]
+        self.run = dict(id=5, head_sha=self.sha, event="pull_request", path=".github/workflows/ci.yml",
+                        conclusion="success", pull_requests=[{"number": 1}])
+        self.jobs = [dict(name=k, conclusion="success") for k in ["backend", "frontend", "policy"]]
+        self.protection = {"required_status_checks": {"strict": True, "contexts":
+                           ["frontend", "backend", "policy", "codex/review"]},
+                           "enforce_admins": {"enabled": True},
+                           "required_conversation_resolution": {"enabled": True},
+                           "required_pull_request_reviews": {"required_approving_review_count": 0}}
+        self.reviews = []
+        self.writes = []
+        self.fresh = self.pr
+        self.reads = 0
+
+    def gh(self, path, data=None, method="GET"):
+        name = path.split("?")[0].split("/")[-1]
+        if method != "GET":
+            self.writes.append((method, name, data))
+            if name == "merge":
+                return {"merged": True, "sha": "1234"}
+            return {}
+        if name == "1":
+            self.reads += 1
+            return self.pr if self.reads == 1 else self.fresh
+        return {"reviews": self.reviews, "files": self.files, "runs": {"workflow_runs": [self.run]},
+                "jobs": {"jobs": self.jobs}, "statuses": [], "protection": self.protection}[name]
+
+    def gate(self, verdict="pass", apply=True):
+        answer = dict(verdict=verdict, summary="模拟", findings=[])
+        with patch.object(review, "api", self.gh), patch.object(review, "review_model", return_value=answer):
+            return review.check_pr(self.repo, 1, self.owner, apply)
+
+    def assert_held(self):
+        self.assertFalse(self.gate().startswith("merged"))
+        self.assertNotIn("merge", [w[1] for w in self.writes])
+
+    def test_squash_exact_head_after_checks(self):
+        self.assertEqual(self.gate(), "merged 1234")
+        self.assertEqual(self.writes[-1], ("PUT", "merge", {"sha": self.sha, "merge_method": "squash"}))
+        self.assertEqual(self.writes[0][2]["commit_id"], self.sha)
+        self.assertEqual(self.writes[1][2]["state"], "success")
+
+    def test_dry_run_never_writes(self):
+        self.gate(apply=False)
+        self.assertEqual(self.writes, [])
+
+    def test_changed_during_review(self):
+        self.fresh = dict(self.pr, head={"sha": "d" * 40})
+        self.assert_held()
+        self.assertFalse(self.writes)
+
+    def test_draft_or_hold(self):
+        self.pr["draft"] = True
+        self.assert_held()
+        self.pr.update(draft=False, labels=[{"name": "hold"}])
+        self.assert_held()
+        self.assertEqual(self.writes, [])
+
+    def test_ci_failure_missing_job_stale_head_and_wrong_event(self):
+        for k, v in [("conclusion", "failure"), ("head_sha", "stale"), ("event", "push"),
+                     ("path", "fake.yml"), ("pull_requests", [])]:
+            with patch.dict(self.run, {k: v}):
+                self.assert_held()
+        self.jobs[0]["conclusion"] = "skipped"
+        self.assert_held()
+        self.jobs.pop(0)
+        self.assert_held()
+
+    def test_ci_not_clean_or_unprotected(self):
+        self.pr["mergeable_state"] = "blocked"
+        self.assert_held()
+        self.pr["mergeable_state"] = "clean"
+        self.protection["enforce_admins"]["enabled"] = False
+        self.assert_held()
+
+    def test_codex_block_and_manual(self):
+        self.assertEqual(self.gate("block"), "failure")
+        self.assertEqual(self.gate("manual"), "pending")
+        self.assertNotIn("merge", [w[1] for w in self.writes])
+
+    def test_reject_malformed_or_contradictory_review(self):
+        for v in [None, {}, dict(verdict="pass", summary="ok", findings=["data leak"]),
+                  dict(verdict="unknown", summary="ok", findings=[])]:
+            with self.assertRaises(ValueError):
+                review.validate(v)
+
+    def test_binary_truncated_and_missing_files(self):
+        for value in ("", "@@ -1 +1 @@\n-a"):
+            self.files[0]["patch"] = value
+            self.assert_held()
+        self.files.clear()
+        self.assert_held()
+
+    def test_human_veto_and_requested_review(self):
+        self.pr["requested_reviewers"] = [{"login": "alice"}]
+        self.assert_held()
+        self.pr["requested_reviewers"].clear()
+        self.reviews = [self.vote("CHANGES_REQUESTED")]
+        self.assert_held()
+
+    def vote(self, state="APPROVED", author="alice", sha=None):
+        return dict(state=state, user={"login": author}, commit_id=sha or self.sha,
+                    author_association="COLLABORATOR", body="OK")
+
+    def test_fork_needs_independent_approval_on_latest_sha(self):
+        self.pr["head"]["repo"] = {"full_name": "other/fork"}
+        for approval in ([], [self.vote(author="dev")], [self.vote(sha="old")]):
+            self.reviews = approval
+            self.assert_held()
+        self.reviews = [self.vote()]
+        self.assertEqual(self.gate(), "merged 1234")
+
+    def test_sensitive_paths_and_renames(self):
+        for path in [".github/workflows/ci.yml", "scripts/review.py", "backend/pom.xml",
+                     "backend/src/main/java/his/security/Rules.java", "frontend/package.json"]:
+            self.files[0]["previous_filename"] = path
+            self.assert_held()
+
+    def test_branch_contract(self):
+        settings = json.loads(Path(".github/protection.json").read_text())
+        checks = settings["required_status_checks"]["checks"]
+        self.assertEqual({x["context"] for x in checks}, review.CHECKS | {review.CONTEXT})
+        self.assertTrue(settings["required_status_checks"]["strict"] and settings["enforce_admins"])
+        self.assertFalse(settings["allow_force_pushes"] or settings["allow_deletions"])
+
+    def test_existing_review_deduplicated(self):
+        tag = f"<!-- his-review:v1 {self.pr['base']['sha']} {self.sha} block -->"
+        self.reviews = [dict(self.vote("COMMENTED", author=self.owner), body=tag)]
+        self.assert_held()
+        self.assertNotIn("reviews", [w[1] for w in self.writes])
+
+
+class PlanningTests(unittest.TestCase):
+    def test_owner_and_scope(self):
+        import re
+        issues = json.loads(Path("docs/issues.json").read_text())
+        self.assertEqual([row["title"][1:4] for row in issues], [f"T{i:02}" for i in range(1, 16)])
+        self.assertEqual([sum(i["owner"] == f"D{n}" for i in issues) for n in range(1, 6)], [7, 2, 2, 2, 2])
+        rows = re.findall(r"^\| (\d\d) \| .+? \| (D\d) / (T\d\d) \| (P\d) \|", Path("docs/acceptance.md").read_text(), re.M)
+        self.assertEqual([int(r[0]) for r in rows], list(range(1, 33)))
+        self.assertEqual(sum(r[3] == "P0" for r in rows), 13)
+        for _, owner, ticket, priority in rows:
+            entry = issues[int(ticket[1:]) - 1]
+            self.assertEqual((owner, priority), (entry["owner"], entry["priority"]))

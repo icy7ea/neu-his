@@ -1,0 +1,106 @@
+# Codex 辅助搭建。非受信 PR 仅在临时托管 runner 上以只读权限运行。
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend:
+    name: frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  backend:
+    name: backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: his_ci
+          MYSQL_ROOT_PASSWORD: ci-temporary
+          MYSQL_USER: his_ci
+          MYSQL_PASSWORD: ci-only
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s --health-timeout=3s --health-retries=10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: backend/pom.xml
+      - run: mvn -B --no-transfer-progress verify
+      - name: Test JAR with disposable MySQL and Redis
+        env:
+          SPRING_PROFILES_ACTIVE: mysql,redis
+          DB_URL: 'jdbc:mysql://127.0.0.1:3306/his_ci?allowPublicKeyRetrieval=true&sslMode=DISABLED'
+          DB_USERNAME: his_ci
+          DB_PASSWORD: ci-only
+          SPRING_DATA_REDIS_HOST: 127.0.0.1
+          MYSQL_ID: ${{ job.services.mysql.id }}
+          REDIS_ID: ${{ job.services.redis.id }}
+        run: |
+          set -euo pipefail
+          for file in schema data; do
+            docker exec -i "$MYSQL_ID" mysql --default-character-set=utf8mb4 -uhis_ci -pci-only his_ci < "src/main/resources/db/$file.sql"
+          done
+          java -jar target/his-service.jar > "$RUNNER_TEMP/server.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          python3 scripts/smoke.py || { cat "$RUNNER_TEMP/server.log"; exit 1; }
+          ttl=$(docker exec "$REDIS_ID" redis-cli TTL 'his:departments::active')
+          test "$ttl" -gt 0 && test "$ttl" -le 300 || exit 1
+
+  policy:
+    name: policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts/tests -v

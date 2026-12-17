@@ -1,0 +1,17 @@
+name: 缺陷报告
+description: 使用模拟数据给出最小复现步骤。安全问题请遵循 SECURITY.md。
+title: "[Bug] "
+body:
+  - type: textarea
+    id: steps
+    attributes:
+      label: 环境、角色和复现步骤
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期与实际结果
+      description: 请勿附上真实患者资料、令牌或账号凭据。
+    validations:
+      required: true

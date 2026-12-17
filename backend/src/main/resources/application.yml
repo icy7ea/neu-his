@@ -1,0 +1,57 @@
+# Codex 辅助搭建。默认仅访问本机内存库，MySQL 的导入步骤见 backend/README.md。
+spring:
+  application:
+    name: his-service
+  datasource:
+    url: jdbc:h2:mem:his;MODE=MySQL;DB_CLOSE_DELAY=-1
+  sql:
+    init:
+      mode: embedded
+      schema-locations: classpath:db/schema.sql
+      data-locations: classpath:db/data.sql
+      encoding: UTF-8
+  data:
+    redis:
+      repositories:
+        enabled: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+  health:
+    redis:
+      enabled: false
+
+---
+spring:
+  config:
+    activate:
+      on-profile: mysql
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+  sql:
+    init:
+      mode: never
+
+---
+spring:
+  config:
+    activate:
+      on-profile: redis
+  data:
+    redis:
+      connect-timeout: 2s
+      timeout: 2s
+
+management:
+  health:
+    redis:
+      enabled: true

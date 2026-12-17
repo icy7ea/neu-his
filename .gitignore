@@ -1,0 +1,36 @@
+# Local course materials, submissions and private records
+/项目实训任务清单与验收要求*.md
+/output/
+/tmp/
+/submissions/
+/.local/
+/private/
+*.zip
+*.log
+*.dump
+*.pem
+*.p12
+*.key
+.env
+.env.*
+!.env.example
+**/application-local.*
+**/application-secret.*
+*.mv.db
+*.sqlite*
+
+# Local build state
+node_modules/
+dist/
+coverage/
+target/
+*.class
+*.jar
+!maven-wrapper.jar
+__pycache__/
+*.pyc
+*.tsbuildinfo
+.idea/
+.vscode/
+.DS_Store
+*.iml
