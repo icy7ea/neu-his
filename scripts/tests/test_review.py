@@ -1,5 +1,6 @@
 """Codex 辅助创建，模拟 GitHub API 响应，不需要凭据。"""
 import json
+import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,12 +16,17 @@ class GateTests(unittest.TestCase):
     def setUp(self):
         self.pr = dict(state="open", draft=False, labels=[], changed_files=1, user={"login": "dev"},
                        mergeable=True, mergeable_state="clean", requested_reviewers=[], requested_teams=[],
-                       head={"sha": self.sha, "repo": {"full_name": self.repo}},
+                       head={"sha": self.sha, "ref": "codex/policy", "repo": {"full_name": self.repo}},
                        base={"sha": "b" * 40, "ref": "main"})
         self.files = [dict(filename="frontend/src/App.vue", status="modified", changes=2,
                            additions=1, deletions=1, patch="@@ -1 +1 @@\n-a\n+b")]
-        self.run = dict(id=5, head_sha=self.sha, event="pull_request", path=".github/workflows/ci.yml",
+        self.history = [dict(activity_type="branch_creation", ref="refs/heads/codex/policy",
+                             actor={"login": self.owner}, before="0" * 40, after=self.sha)]
+        self.commits = [dict(sha=self.sha, author={"login": self.owner}, committer={"login": self.owner})]
+        self.run = dict(id=5, run_number=6, actor={"login": self.owner}, triggering_actor={"login": self.owner},
+                        head_sha=self.sha, event="pull_request", path=".github/workflows/ci.yml",
                         conclusion="success", pull_requests=[{"number": 1}])
+        self.runs = [self.run]
         self.jobs = [dict(name=k, conclusion="success") for k in ["backend", "frontend", "policy"]]
         self.protection = {"required_status_checks": {"strict": True, "contexts":
                            ["frontend", "backend", "policy", "codex/review"]},
@@ -42,8 +48,8 @@ class GateTests(unittest.TestCase):
         if name == "1":
             self.reads += 1
             return self.pr if self.reads == 1 else self.fresh
-        return {"reviews": self.reviews, "files": self.files, "runs": {"workflow_runs": [self.run]},
-                "jobs": {"jobs": self.jobs}, "statuses": [], "protection": self.protection}[name]
+        return {"activity": self.history, "reviews": self.reviews, "files": self.files, "runs": {"workflow_runs": self.runs},
+                "commits": self.commits, "jobs": {"jobs": self.jobs}, "statuses": [], "protection": self.protection}[name]
 
     def gate(self, verdict="pass", apply=True):
         answer = dict(verdict=verdict, summary="模拟", findings=[])
@@ -84,6 +90,13 @@ class GateTests(unittest.TestCase):
         self.jobs[0]["conclusion"] = "skipped"
         self.assert_held()
         self.jobs.pop(0)
+        self.assert_held()
+
+    def test_latest_ci_run_number_wins_in_either_order(self):
+        self.runs.insert(0, dict(self.run, run_number=5, conclusion="cancelled"))
+        self.assertEqual(self.gate(), "merged 1234")
+        self.writes.clear()
+        self.runs.append(dict(self.run, run_number=7, conclusion="failure"))
         self.assert_held()
 
     def test_ci_not_clean_or_unprotected(self):
@@ -136,6 +149,97 @@ class GateTests(unittest.TestCase):
             self.files[0]["previous_filename"] = path
             self.assert_held()
 
+    def test_business_views_and_tests_do_not_need_extra_approval_by_name(self):
+        for path in ["frontend/src/features/payment/Payment.vue", "frontend/tests/billing.spec.ts",
+                     "backend/src/test/java/his/PrescriptionStateTest.java", "frontend/src/features/refund/Form.vue"]:
+            self.files[0]["filename"] = path
+            self.assertEqual(self.gate(), "merged 1234")
+
+    def test_business_writes_still_require_independent_approval(self):
+        for module in ["Payment", "Billing", "Prescription", "Refund"]:
+            path = f"backend/src/main/java/his/{module}Service.java"
+            with patch.dict(self.files[0], filename=path):
+                self.assertEqual(self.gate(), "pending")
+            with patch.dict(self.files[0], previous_filename=path):
+                self.assertEqual(self.gate(), "pending")
+        self.reviews = [self.vote()]
+        with patch.dict(self.files[0], filename=path):
+            self.assertEqual(self.gate(), "merged 1234")
+
+    def test_non_owner_cannot_redefine_smoke_checks(self):
+        for path in ["frontend/tests/smoke.spec.ts", "backend/scripts/smoke.py"]:
+            self.files[0]["filename"] = path
+            self.assertEqual(self.gate(), "pending")
+
+    def test_rules_require_owner_or_independent_approval(self):
+        self.files[0]["filename"] = "scripts/review.py"
+        self.pr["commits"] = 1
+        self.assertEqual(self.gate(), "pending")
+        self.reviews = [self.vote()]
+        self.assertEqual(self.gate(), "merged 1234")
+        self.reviews.clear()
+        self.pr["user"]["login"] = self.owner
+        self.assertEqual(self.gate(), "merged 1234")
+        self.assertEqual(self.gate("block"), "failure")
+        self.assertEqual(self.gate("manual"), "pending")
+        self.run["conclusion"] = "failure"
+        self.writes.clear()
+        self.assert_held()
+
+    def test_owner_rule_change_still_checks_origin_actor_and_all_commits(self):
+        self.files[0]["filename"] = ".github/workflows/ci.yml"
+        self.pr.update(user={"login": self.owner}, commits=1)
+        with patch.dict(self.pr["head"], repo={"full_name": "other/fork"}):
+            self.assert_held()
+        with patch.dict(self.pr, commits=2):
+            self.assert_held()
+        for fields in [dict(sha="old"), dict(author=None), dict(committer={"login": "dev"})]:
+            with patch.dict(self.commits[0], fields):
+                self.assert_held()
+        self.files[0]["previous_filename"] = "backend/pom.xml"
+        self.assert_held()
+
+    def test_reruns_do_not_grant_or_remove_credit_for_a_push(self):
+        self.files[0]["filename"] = "scripts/review.py"
+        self.pr.update(user={"login": self.owner}, commits=1)
+        self.run.update(run_attempt=3, triggering_actor={"login": "dev"})
+        self.assertEqual(self.gate(), "merged 1234")
+        self.run.update(triggering_actor={"login": self.owner})
+        self.history[0]["actor"] = {"login": "dev"}
+        self.assertEqual(self.gate(), "pending")
+
+    def test_earlier_push_by_other_account_cannot_hide_behind_owner_head(self):
+        self.files[0]["filename"] = "scripts/review.py"
+        self.pr.update(user={"login": self.owner}, commits=3)
+        first, middle = "1" * 40, "2" * 40
+        self.commits[:0] = [dict(self.commits[0], sha=sha) for sha in (first, middle)]
+        created = dict(self.history[0], after=first)
+        change = dict(created, activity_type="push", before=first, after=middle, actor={"login": "dev"})
+        latest = dict(created, activity_type="push", before=middle, after=self.sha)
+        self.history = [latest, change, created]
+        self.assertEqual(self.gate(), "pending")
+        change["actor"] = {"login": self.owner}
+        self.assertEqual(self.gate(), "merged 1234")
+        for invalid in [[], [latest], [latest, created], [dict(latest, after="stale"), change, created],
+                        [latest, dict(change, activity_type="force_push"), created],
+                        [latest, change, dict(created, ref="refs/heads/other")]]:
+            self.history = invalid
+            self.assertEqual(self.gate(), "pending")
+
+    def test_only_reads_retry_transient_network_failures(self):
+        failure = subprocess.CalledProcessError(1, "gh", stderr="EOF")
+        ok = subprocess.CompletedProcess("gh", 0, stdout="[]")
+        with patch.object(review.time, "sleep"), patch.object(review.subprocess, "run") as run:
+            run.side_effect = [failure, ok]
+            self.assertEqual(review.api("test"), [])
+            self.assertEqual(run.call_count, 2)
+            for method in ["POST", "PUT"]:
+                run.reset_mock()
+                run.side_effect = [failure, ok]
+                with self.assertRaises(subprocess.CalledProcessError):
+                    review.api("test", {}, method)
+                self.assertEqual(run.call_count, 1)
+
     def test_branch_contract(self):
         settings = json.loads(Path(".github/protection.json").read_text())
         checks = settings["required_status_checks"]["checks"]
@@ -143,8 +247,14 @@ class GateTests(unittest.TestCase):
         self.assertTrue(settings["required_status_checks"]["strict"] and settings["enforce_admins"])
         self.assertFalse(settings["allow_force_pushes"] or settings["allow_deletions"])
 
+    def test_old_review_policy_is_not_reused(self):
+        tag = f"<!-- his-review:v1 {self.pr['base']['sha']} {self.sha} pass -->"
+        self.reviews = [dict(self.vote("COMMENTED", author=self.owner), body=tag)]
+        self.assertEqual(self.gate("block"), "failure")
+        self.assertEqual(self.writes[0][1], "reviews")
+
     def test_existing_review_deduplicated(self):
-        tag = f"<!-- his-review:v1 {self.pr['base']['sha']} {self.sha} block -->"
+        tag = f"<!-- his-review:{review.REVIEW_VERSION} {self.pr['base']['sha']} {self.sha} block -->"
         self.reviews = [dict(self.vote("COMMENTED", author=self.owner), body=tag)]
         self.assert_held()
         self.assertNotIn("reviews", [w[1] for w in self.writes])
