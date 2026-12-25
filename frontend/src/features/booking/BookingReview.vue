@@ -114,6 +114,19 @@ const statusBadge = computed(() => {
   return { label: '待确认', kind: 'pending' as const }
 })
 
+const reviewLead = computed(() => {
+  if (isConfirming.value || submitting.value) {
+    return '已向服务端发起本次模拟挂号确认，是否扣号以服务端返回结果为准，请稍候。'
+  }
+  if (isAwaitingSync.value) {
+    return '本次确认暂未收到服务端响应，是否已扣号请以服务端核验结果为准。'
+  }
+  if (hasInvalidBookedReceipt.value) {
+    return '服务端状态存在回执异常，是否已完成挂号与扣号请以服务端核验结果为准。'
+  }
+  return '当前仅选定意向号源，尚未扣号。请核对以下信息，点击确认后才会提交模拟挂号。'
+})
+
 const receiptText = computed(() => {
   if (!receipt.value) return ''
   return [
@@ -194,7 +207,7 @@ function requestBack() {
         <span :class="['status-pill', `is-${statusBadge.kind}`]">{{ statusBadge.label }}</span>
       </div>
       <h1>核对挂号信息</h1>
-      <p class="lead">当前仅选定意向号源，尚未扣号。请核对以下信息，点击确认后才会提交模拟挂号。</p>
+      <p class="lead">{{ reviewLead }}</p>
     </template>
 
     <div v-if="isConfirming" class="status-banner is-submitting" role="status" aria-live="polite">
@@ -267,7 +280,7 @@ function requestBack() {
         </div>
       </div>
       <div v-else-if="state.phase === 'PENDING'" class="row confirm">
-        <span>{{ isAwaitingSync ? '待核验最新状态，请先核对结果' : '教学模拟，不会实际扣费' }}</span>
+        <span>{{ isAwaitingSync ? '待核验最新状态，请以服务端核验结果为准' : isConfirming ? '已提交服务端处理，请等待结果' : '教学模拟，不会实际扣费' }}</span>
         <button
           type="button"
           class="primary"

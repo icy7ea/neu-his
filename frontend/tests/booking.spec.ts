@@ -194,6 +194,8 @@ describe('T07 预约确认与教学模拟回执', () => {
     expect(request.mock.calls.filter(([cfg]) => cfg.url.endsWith('/confirm'))).toHaveLength(1)
     expect(root.textContent).toContain('提交中')
     expect(root.textContent).toContain('正在提交模拟挂号')
+    expect(root.textContent).not.toContain('尚未扣号')
+    expect(root.textContent).toContain('以服务端返回结果为准')
     expect(button('正在提交…').disabled).toBe(true)
     expect(button('重选医生').disabled).toBe(true)
 
@@ -292,6 +294,8 @@ describe('T07 预约确认与教学模拟回执', () => {
 
     expect(root.textContent).toContain('待核验')
     expect(root.textContent).toContain('结果待核验')
+    expect(root.textContent).toContain('以服务端核验结果为准')
+    expect(root.textContent).not.toContain('尚未扣号')
     expect(root.textContent).not.toContain('模拟挂号成功')
     expect(button('确认模拟挂号').disabled).toBe(true)
     expect(button('重选医生').disabled).toBe(true)
@@ -451,5 +455,51 @@ describe('T07 预约确认与教学模拟回执', () => {
 
     expect(root.textContent).not.toContain('模拟挂号成功')
     expect(root.querySelector('.receipt-code')).toBeNull()
+    if (invalidState.phase === 'BOOKED') {
+      expect(root.textContent).not.toContain('尚未扣号')
+    }
+  })
+
+  it('提交中与待核验状态均不得显示“尚未扣号”，仅未提交待确认时可显示', async () => {
+    mounted = createApp({
+      render: () => h(BookingReview, {
+        state: pendingA,
+        locked: false,
+        confirming: false,
+        needsSync: false,
+      }),
+    })
+    mounted.mount(root)
+    await nextTick()
+    expect(root.textContent).toContain('尚未扣号')
+    mounted.unmount()
+
+    mounted = createApp({
+      render: () => h(BookingReview, {
+        state: pendingA,
+        locked: true,
+        confirming: true,
+        needsSync: false,
+      }),
+    })
+    mounted.mount(root)
+    await nextTick()
+    expect(root.textContent).toContain('提交中')
+    expect(root.textContent).not.toContain('尚未扣号')
+    mounted.unmount()
+
+    mounted = createApp({
+      render: () => h(BookingReview, {
+        state: pendingA,
+        locked: true,
+        confirming: false,
+        needsSync: true,
+      }),
+    })
+    mounted.mount(root)
+    await nextTick()
+    expect(root.textContent).toContain('待核验')
+    expect(root.textContent).not.toContain('尚未扣号')
+    expect(root.textContent).toContain('以服务端核验结果为准')
   })
 })
