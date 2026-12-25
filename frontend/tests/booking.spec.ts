@@ -262,7 +262,7 @@ describe('T07 预约确认与教学模拟回执', () => {
     expect(root.textContent).toContain('GH-DEMO-20300822')
   })
 
-  it('号源失效（409）后自动核对状态并返回排班列表，满号班次不可点', async () => {
+  it('号源失效（409）后自动核对状态，仅保留仍可预约的班次', async () => {
     await mountAppToReview()
     request.mockRejectedValueOnce({
       isAxiosError: true,
@@ -277,8 +277,11 @@ describe('T07 预约确认与教学模拟回执', () => {
     expect(root.textContent).toContain('会话或号源已更新')
     expect(root.querySelector('.confirm')).toBeNull()
     const selectButtons = [...root.querySelectorAll('button')].filter(el => el.textContent?.trim() === '选择')
-    expect(selectButtons[0].disabled).toBe(true)
-    expect(selectButtons[1].disabled).toBe(false)
+    // Codex 同步 T06 的满号过滤规则，核对剩余班次确实属于另一位可预约医生。
+    expect(selectButtons).toHaveLength(1)
+    expect(root.querySelector('.slot-list')?.textContent).not.toContain(slotA.doctorName)
+    expect(selectButtons[0].closest('.doctor')?.textContent).toContain(slotB.doctorName)
+    expect(selectButtons[0].disabled).toBe(false)
   })
 
   it('确认响应丢失后展示待核验并禁止自动重发；点击核对最新状态恢复同一回执且可复制', async () => {
